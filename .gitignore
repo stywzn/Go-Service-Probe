@@ -1,0 +1,10 @@
+# Binaries
+probe
+probe-*
+*.exe
+
+# Environment variables (CRITICAL: Do not commit .env)
+.env
+
+# Go workspace
+go.work
