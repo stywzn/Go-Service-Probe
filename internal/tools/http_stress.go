@@ -63,7 +63,7 @@ func (t *HTTPStressTool) Execute(ctx context.Context, argsJSON string) (string, 
 		return "", fmt.Errorf("argument parsing failed: %v", err)
 	}
 
-	// Safety limits to prevent accidental DDoS
+	// 安全限制
 	if args.Concurrency > 1000 {
 		args.Concurrency = 1000
 	}
@@ -73,48 +73,70 @@ func (t *HTTPStressTool) Execute(ctx context.Context, argsJSON string) (string, 
 
 	fmt.Printf("[HTTPStressTool] Executing test on %s (C=%d, D=%ds)\n", args.TargetURL, args.Concurrency, args.DurationSec)
 
-	var wg sync.WaitGroup
-	timeout := time.After(time.Duration(args.DurationSec) * time.Second)
-	results := make(chan int, args.Concurrency*100)
+	// ==========================================
+	// 修复 1: 将传入的 Ctrl+C Context 与 倒计时超时 完美结合
+	// ==========================================
+	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(args.DurationSec)*time.Second)
+	defer cancel()
 
-	// Launch concurrent workers
+	var wg sync.WaitGroup
+
+	// ==========================================
+	// 修复 2: 废弃 Channel，改用 Mutex 防死锁
+	// ==========================================
+	var mu sync.Mutex
+	statusCounts := make(map[int]int)
+	totalReq := 0
+
+	// 启动并发大军
 	for i := 0; i < args.Concurrency; i++ {
 		wg.Add(1)
-		go func() {
+		go func(workerID int) {
 			defer wg.Done()
+
+			// 每个协程自己独立的短超时 Client，防止单次请求卡死
 			client := &http.Client{Timeout: 3 * time.Second}
-			req, _ := http.NewRequest(args.Method, args.TargetURL, nil)
 
 			for {
 				select {
-				case <-ctx.Done():
-					return
-				case <-timeout:
-					return
+				case <-timeoutCtx.Done():
+					// 重点：检查到底是时间到了，还是人手按了 Ctrl+C
+					if timeoutCtx.Err() == context.Canceled {
+						fmt.Printf("⚠️ Worker [%d] stopping safely due to manual cancellation (Ctrl+C)\n", workerID)
+					}
+					return // 安全退出当前打工协程
+
 				default:
-					resp, err := client.Do(req)
+					// ==========================================
+					// 修复 3: 请求必须绑上 Context，拔网线瞬间中断！
+					// ==========================================
+					req, err := http.NewRequestWithContext(timeoutCtx, args.Method, args.TargetURL, nil)
 					if err != nil {
-						results <- 500
-					} else {
-						results <- resp.StatusCode
+						return
+					}
+
+					resp, err := client.Do(req)
+
+					statusCode := 500
+					if err == nil {
+						statusCode = resp.StatusCode
 						resp.Body.Close()
 					}
+
+					// 加锁统计结果，绝对不会像 channel 那样把主线程卡死
+					mu.Lock()
+					statusCounts[statusCode]++
+					totalReq++
+					mu.Unlock()
 				}
 			}
-		}()
+		}(i)
 	}
 
+	// 现在 wg.Wait() 绝对不会卡死了！
 	wg.Wait()
-	close(results)
 
-	// Aggregate results
-	statusCounts := make(map[int]int)
-	totalReq := 0
-	for code := range results {
-		statusCounts[code]++
-		totalReq++
-	}
-
+	// 汇总压测报告
 	qps := 0
 	if args.DurationSec > 0 {
 		qps = totalReq / args.DurationSec
