@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go-service-probe/internal/llm"
+	"go-service-probe/internal/logger"
 )
 
 // HTTPStressArgs defines the JSON structure expected from the LLM
@@ -19,32 +20,28 @@ type HTTPStressArgs struct {
 	DurationSec int    `json:"duration_sec"`
 }
 
-// HTTPStressTool implements the AgentTool interface
+// HTTPStressTool implements concurrent HTTP load testing
 type HTTPStressTool struct{}
 
-func (t *HTTPStressTool) Name() string {
-	return "http_stress_tester"
-}
+func (t *HTTPStressTool) Name() string { return "http_stress_tester" }
 
 func (t *HTTPStressTool) Description() string {
-	return "A generic HTTP stress testing tool. Use this to benchmark any API endpoint or reproduce high-load scenarios."
+	return "Perform HTTP stress/load testing against any endpoint. Use this to benchmark APIs, reproduce high-load scenarios, or verify gateway rate limiting and circuit breaker behavior."
 }
 
-// GetParameters returns the JSON schema for LLM input validation
 func (t *HTTPStressTool) GetParameters() any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"target_url":   map[string]any{"type": "string", "description": "The URL to test"},
-			"method":       map[string]any{"type": "string", "description": "HTTP method (e.g., GET, POST)"},
-			"concurrency":  map[string]any{"type": "integer", "description": "Number of concurrent workers"},
-			"duration_sec": map[string]any{"type": "integer", "description": "Test duration in seconds"},
+			"target_url":   map[string]any{"type": "string", "description": "The full URL to stress test (e.g. http://localhost:8080/api/v1/health)"},
+			"method":       map[string]any{"type": "string", "description": "HTTP method: GET, POST, PUT, DELETE"},
+			"concurrency":  map[string]any{"type": "integer", "description": "Number of concurrent goroutines (max 1000)"},
+			"duration_sec": map[string]any{"type": "integer", "description": "Test duration in seconds (max 120)"},
 		},
 		"required": []string{"target_url", "method", "concurrency", "duration_sec"},
 	}
 }
 
-// ToLLMDefinition converts the tool metadata into the standard LLM API format
 func (t *HTTPStressTool) ToLLMDefinition() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Type: "function",
@@ -56,98 +53,130 @@ func (t *HTTPStressTool) ToLLMDefinition() llm.ToolDefinition {
 	}
 }
 
-// Execute performs the actual stress test using goroutines
+// Execute runs the actual stress test using goroutines
 func (t *HTTPStressTool) Execute(ctx context.Context, argsJSON string) (string, error) {
 	var args HTTPStressArgs
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-		return "", fmt.Errorf("argument parsing failed: %v", err)
+		return "", fmt.Errorf("argument parsing failed: %w", err)
 	}
 
-	// 安全限制
+	// Safety caps
+	if args.Concurrency <= 0 {
+		args.Concurrency = 10
+	}
 	if args.Concurrency > 1000 {
 		args.Concurrency = 1000
 	}
-	if args.DurationSec > 60 {
-		args.DurationSec = 60
+	if args.DurationSec <= 0 {
+		args.DurationSec = 10
+	}
+	if args.DurationSec > 120 {
+		args.DurationSec = 120
+	}
+	if args.Method == "" {
+		args.Method = "GET"
 	}
 
-	fmt.Printf("[HTTPStressTool] Executing test on %s (C=%d, D=%ds)\n", args.TargetURL, args.Concurrency, args.DurationSec)
+	log := logger.Ctx(ctx)
+	log.Info("starting HTTP stress test",
+		"target", args.TargetURL,
+		"concurrency", args.Concurrency,
+		"duration_sec", args.DurationSec,
+		"method", args.Method,
+	)
 
-	// ==========================================
-	// 修复 1: 将传入的 Ctrl+C Context 与 倒计时超时 完美结合
-	// ==========================================
+	startTime := time.Now()
 	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(args.DurationSec)*time.Second)
 	defer cancel()
 
-	var wg sync.WaitGroup
+	var (
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		statusCounts = make(map[int]int)
+		totalReq     int
+		totalLatency time.Duration
+	)
 
-	// ==========================================
-	// 修复 2: 废弃 Channel，改用 Mutex 防死锁
-	// ==========================================
-	var mu sync.Mutex
-	statusCounts := make(map[int]int)
-	totalReq := 0
-
-	// 启动并发大军
 	for i := 0; i < args.Concurrency; i++ {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-
-			// 每个协程自己独立的短超时 Client，防止单次请求卡死
-			client := &http.Client{Timeout: 3 * time.Second}
+			client := &http.Client{Timeout: 5 * time.Second}
 
 			for {
 				select {
 				case <-timeoutCtx.Done():
-					// 重点：检查到底是时间到了，还是人手按了 Ctrl+C
-					if timeoutCtx.Err() == context.Canceled {
-						fmt.Printf("⚠️ Worker [%d] stopping safely due to manual cancellation (Ctrl+C)\n", workerID)
-					}
-					return // 安全退出当前打工协程
-
+					return
 				default:
-					// ==========================================
-					// 修复 3: 请求必须绑上 Context，拔网线瞬间中断！
-					// ==========================================
 					req, err := http.NewRequestWithContext(timeoutCtx, args.Method, args.TargetURL, nil)
 					if err != nil {
 						return
 					}
 
+					reqStart := time.Now()
 					resp, err := client.Do(req)
+					latency := time.Since(reqStart)
 
-					statusCode := 500
+					statusCode := 0
 					if err == nil {
 						statusCode = resp.StatusCode
 						resp.Body.Close()
+					} else {
+						statusCode = 599 // network error
 					}
 
-					// 加锁统计结果，绝对不会像 channel 那样把主线程卡死
 					mu.Lock()
 					statusCounts[statusCode]++
 					totalReq++
+					totalLatency += latency
 					mu.Unlock()
 				}
 			}
 		}(i)
 	}
 
-	// 现在 wg.Wait() 绝对不会卡死了！
 	wg.Wait()
+	elapsed := time.Since(startTime).Seconds()
 
-	// 汇总压测报告
-	qps := 0
-	if args.DurationSec > 0 {
-		qps = totalReq / args.DurationSec
+	qps := 0.0
+	avgLatencyMs := 0.0
+	if elapsed > 0 {
+		qps = float64(totalReq) / elapsed
+	}
+	if totalReq > 0 {
+		avgLatencyMs = float64(totalLatency.Milliseconds()) / float64(totalReq)
+	}
+
+	// Count errors
+	errorCount := 0
+	for code, count := range statusCounts {
+		if code >= 500 || code == 0 || code == 599 {
+			errorCount += count
+		}
+	}
+
+	errorRate := 0.0
+	if totalReq > 0 {
+		errorRate = float64(errorCount) / float64(totalReq) * 100
 	}
 
 	report := map[string]any{
 		"target":           args.TargetURL,
+		"method":           args.Method,
+		"concurrency":      args.Concurrency,
+		"duration_sec":     elapsed,
 		"total_requests":   totalReq,
-		"qps":              qps,
+		"qps":              fmt.Sprintf("%.2f", qps),
+		"avg_latency_ms":   fmt.Sprintf("%.2f", avgLatencyMs),
+		"error_rate_pct":   fmt.Sprintf("%.2f", errorRate),
 		"status_breakdown": statusCounts,
 	}
+
+	log.Info("stress test complete",
+		"total_requests", totalReq,
+		"qps", qps,
+		"error_rate_pct", errorRate,
+	)
 
 	respBytes, _ := json.Marshal(report)
 	return string(respBytes), nil
